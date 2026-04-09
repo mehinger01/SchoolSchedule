@@ -5,8 +5,15 @@
  *  1. Tally demand for each course from student requests.
  *  2. Create enough sections to accommodate demand (capped at maxEnrollment).
  *  3. Assign qualified teachers to sections (round-robin, respecting maxSections).
- *  4. Assign periods to sections, avoiding teacher period double-booking.
- *  5. Enroll students into sections, avoiding student period conflicts.
+ *  4. Assign periods with the DSatur graph-coloring heuristic:
+ *       - Build a conflict graph where an edge between two sections means a
+ *         student co-requests both courses (soft) or they share a teacher (hard).
+ *       - At each step pick the unassigned section with the highest "saturation
+ *         degree" (most distinct periods already used by its placed neighbors).
+ *         Ties broken by raw edge-count (most constrained first).
+ *       - Assign the period with zero (or fewest) co-request conflicts with
+ *         already-placed courses, breaking ties by least-loaded period.
+ *  5. Enroll students into sections, processing most-constrained courses first.
  *  6. Collect and categorise conflicts/exceptions.
  */
 
@@ -71,12 +78,10 @@ export function runScheduler(
   }
 
   // ── Step 3: Assign teachers to sections ───────────────────────────────────
-  // Track how many sections each teacher has been assigned
   const teacherSectionCount = new Map<string, number>(
     teachers.map((t) => [t.id, 0]),
   );
 
-  // Group sections by course and pick teachers round-robin
   const sectionsByCourse = new Map<string, Section[]>();
   for (const sec of sections) {
     const arr = sectionsByCourse.get(sec.courseId) ?? [];
@@ -85,7 +90,6 @@ export function runScheduler(
   }
 
   for (const [courseId, secs] of sectionsByCourse) {
-    // Qualified teachers for this course
     const qualified = teachers.filter(
       (t) =>
         t.qualifiedCourseIds.includes(courseId) &&
@@ -104,9 +108,8 @@ export function runScheduler(
       continue;
     }
 
-    let rr = 0; // round-robin index
+    let rr = 0;
     for (const sec of secs) {
-      // Advance round-robin to a teacher still under their limit
       let attempts = 0;
       while (
         (teacherSectionCount.get(qualified[rr % qualified.length].id) ?? 0) >=
@@ -118,9 +121,7 @@ export function runScheduler(
       }
 
       const teacher = qualified[rr % qualified.length];
-      if (
-        (teacherSectionCount.get(teacher.id) ?? 0) < teacher.maxSections
-      ) {
+      if ((teacherSectionCount.get(teacher.id) ?? 0) < teacher.maxSections) {
         sec.teacherId = teacher.id;
         teacherSectionCount.set(
           teacher.id,
@@ -138,60 +139,240 @@ export function runScheduler(
     }
   }
 
-  // ── Step 4: Assign periods to sections ────────────────────────────────────
-  // Teacher cannot have two sections in the same period
-  const teacherPeriodUsed = new Map<string, Set<number>>();
+  // ── Step 4: Assign periods via DSatur graph-coloring ─────────────────────
+  //
+  // Two sections conflict if:
+  //   (a) [hard] they share a teacher — must be different periods, or
+  //   (b) [soft] at least one student co-requests both courses — should be
+  //       different periods to allow that student to attend both.
+  //
+  // DSatur selects the unassigned section with the most "saturated"
+  // neighbourhood (most distinct periods already used by its placed
+  // conflict-graph neighbours) at every iteration. This mirrors the standard
+  // graph-coloring DSatur heuristic and places the most-constrained sections
+  // first, dramatically reducing cascading conflicts.
 
+  // Build co-request pair set from student data
+  const coRequestPairs = new Set<string>();
+  for (const student of students) {
+    const reqs = student.requestedCourseIds;
+    for (let i = 0; i < reqs.length; i++) {
+      for (let j = i + 1; j < reqs.length; j++) {
+        coRequestPairs.add([reqs[i], reqs[j]].sort().join('|'));
+      }
+    }
+  }
+
+  const areCoRequested = (a: string, b: string): boolean =>
+    coRequestPairs.has([a, b].sort().join('|'));
+
+  // Fast section lookup
+  const sectionById = new Map<string, Section>(sections.map((s) => [s.id, s]));
+
+  // Pre-compute conflict neighbours for each section
+  // (includes both hard teacher-constraint neighbours and soft co-request neighbours)
+  const conflictNeighbors = new Map<string, string[]>();
   for (const sec of sections) {
-    if (sec.teacherId === null) {
-      // Try to assign a period even without a teacher
-      let assigned = false;
-      for (let p = 1; p <= TOTAL_PERIODS; p++) {
-        sec.period = p;
-        assigned = true;
-        break;
+    const nbrs: string[] = [];
+    for (const other of sections) {
+      if (other.id === sec.id) continue;
+      const sameTeacher = sec.teacherId !== null && sec.teacherId === other.teacherId;
+      const coReq = areCoRequested(sec.courseId, other.courseId);
+      if (sameTeacher || coReq) nbrs.push(other.id);
+    }
+    conflictNeighbors.set(sec.id, nbrs);
+  }
+
+  // Period-assignment state
+  const teacherPeriodUsed = new Map<string, Set<number>>();
+  const coursesByPeriod = new Map<number, Set<string>>();
+  for (let p = 1; p <= TOTAL_PERIODS; p++) {
+    coursesByPeriod.set(p, new Set<string>());
+  }
+
+  const unassigned = new Set(sections.map((s) => s.id));
+
+  while (unassigned.size > 0) {
+    // ── DSatur selection: pick section with highest saturation degree ───────
+    let bestSecId = '';
+    let bestSat = -1;
+    let bestDeg = -1;
+
+    for (const secId of unassigned) {
+      const nbrs = conflictNeighbors.get(secId) ?? [];
+
+      // Saturation = number of distinct periods already used by placed neighbours
+      const usedByNeighbors = new Set<number>();
+      for (const nId of nbrs) {
+        const nPeriod = sectionById.get(nId)?.period;
+        if (nPeriod !== null && nPeriod !== undefined) usedByNeighbors.add(nPeriod);
       }
-      if (!assigned) {
-        conflicts.push({
-          type: 'no_period',
-          message: `No period available for section ${sec.id}.`,
-          sectionId: sec.id,
-        });
+      const sat = usedByNeighbors.size;
+      const deg = nbrs.length;
+
+      if (sat > bestSat || (sat === bestSat && deg > bestDeg)) {
+        bestSat = sat;
+        bestDeg = deg;
+        bestSecId = secId;
       }
-      continue;
     }
 
-    const usedPeriods =
-      teacherPeriodUsed.get(sec.teacherId) ?? new Set<number>();
+    unassigned.delete(bestSecId);
+    const sec = sectionById.get(bestSecId)!;
 
-    let assigned = false;
+    // ── Period selection: fewest co-request conflicts, then least load ──────
+    const teacherUsed: Set<number> = sec.teacherId
+      ? (teacherPeriodUsed.get(sec.teacherId) ?? new Set<number>())
+      : new Set<number>();
+
+    let bestPeriod = -1;
+    let bestConflicts = Infinity;
+    let bestLoad = Infinity;
+
     for (let p = 1; p <= TOTAL_PERIODS; p++) {
-      if (!usedPeriods.has(p)) {
-        sec.period = p;
-        usedPeriods.add(p);
-        teacherPeriodUsed.set(sec.teacherId, usedPeriods);
-        assigned = true;
-        break;
+      if (teacherUsed.has(p)) continue;
+
+      const coursesInPeriod = coursesByPeriod.get(p)!;
+      let conflictScore = 0;
+      for (const other of coursesInPeriod) {
+        if (areCoRequested(sec.courseId, other)) conflictScore++;
+      }
+      const load = coursesInPeriod.size;
+
+      if (
+        conflictScore < bestConflicts ||
+        (conflictScore === bestConflicts && load < bestLoad)
+      ) {
+        bestConflicts = conflictScore;
+        bestLoad = load;
+        bestPeriod = p;
       }
     }
 
-    if (!assigned) {
+    if (bestPeriod !== -1) {
+      sec.period = bestPeriod;
+      coursesByPeriod.get(bestPeriod)!.add(sec.courseId);
+      if (sec.teacherId) {
+        const usedSet =
+          teacherPeriodUsed.get(sec.teacherId) ?? new Set<number>();
+        usedSet.add(bestPeriod);
+        teacherPeriodUsed.set(sec.teacherId, usedSet);
+      }
+    } else {
+      // Teacher fully booked across all periods
+      const tName = sec.teacherId
+        ? (teacherById(teachers, sec.teacherId)?.name ?? sec.teacherId)
+        : 'Unknown';
       conflicts.push({
         type: 'no_period',
-        message: `No available period for section ${sec.id} — teacher ${teacherById(teachers, sec.teacherId)?.name ?? sec.teacherId} is fully booked.`,
+        message: `No available period for section ${sec.id} — ${tName} is fully booked.`,
         sectionId: sec.id,
-        teacherId: sec.teacherId,
+        teacherId: sec.teacherId ?? undefined,
       });
       conflicts.push({
         type: 'teacher_overload',
-        message: `${teacherById(teachers, sec.teacherId)?.name ?? sec.teacherId} has more sections than available periods.`,
-        teacherId: sec.teacherId,
+        message: `${tName} has more sections than available periods.`,
+        teacherId: sec.teacherId ?? undefined,
       });
     }
   }
 
+  // ── Step 4b: Hill-climbing local search to eliminate residual conflicts ───
+  //
+  // After DSatur, greedily try to move any section whose current period has
+  // co-request conflicts to a better period.  We repeat until no beneficial
+  // single-section move exists (local minimum).  Teacher-period constraints
+  // are respected: a section can only move to a period where its teacher is
+  // free (no other section of the same teacher is already there).
+
+  {
+    let improved = true;
+    let safetyIter = 0;
+    const MAX_LS_ITERS = 200;
+
+    while (improved && safetyIter++ < MAX_LS_ITERS) {
+      improved = false;
+
+      for (const sec of sections) {
+        if (sec.period === null) continue;
+
+        const currentPeriod = sec.period;
+
+        // Count co-request conflicts in current period
+        let currentScore = 0;
+        for (const other of coursesByPeriod.get(currentPeriod)!) {
+          if (other !== sec.courseId && areCoRequested(sec.courseId, other)) {
+            currentScore++;
+          }
+        }
+        if (currentScore === 0) continue; // already conflict-free
+
+        // Determine which periods this teacher is actually free for
+        // (no other section by the same teacher is there)
+        const teacherBlockedPeriods = new Set<number>();
+        if (sec.teacherId) {
+          for (const other of sections) {
+            if (
+              other.id !== sec.id &&
+              other.teacherId === sec.teacherId &&
+              other.period !== null
+            ) {
+              teacherBlockedPeriods.add(other.period);
+            }
+          }
+        }
+
+        let bestPeriod = currentPeriod;
+        let bestScore = currentScore;
+        let bestLoad = coursesByPeriod.get(currentPeriod)!.size;
+
+        for (let p = 1; p <= TOTAL_PERIODS; p++) {
+          if (p === currentPeriod) continue;
+          if (teacherBlockedPeriods.has(p)) continue;
+
+          const coursesInP = coursesByPeriod.get(p)!;
+          let score = 0;
+          for (const other of coursesInP) {
+            if (areCoRequested(sec.courseId, other)) score++;
+          }
+          const load = coursesInP.size;
+
+          if (
+            score < bestScore ||
+            (score === bestScore && load < bestLoad)
+          ) {
+            bestScore = score;
+            bestLoad = load;
+            bestPeriod = p;
+          }
+        }
+
+        if (bestPeriod !== currentPeriod) {
+          // Apply the move
+          coursesByPeriod.get(currentPeriod)!.delete(sec.courseId);
+          coursesByPeriod.get(bestPeriod)!.add(sec.courseId);
+
+          // Update teacherPeriodUsed — rebuild the teacher's used-period set
+          if (sec.teacherId) {
+            const newUsed = new Set<number>();
+            for (const other of sections) {
+              if (other.teacherId === sec.teacherId) {
+                const p = other.id === sec.id ? bestPeriod : other.period;
+                if (p !== null) newUsed.add(p);
+              }
+            }
+            teacherPeriodUsed.set(sec.teacherId, newUsed);
+          }
+
+          sec.period = bestPeriod;
+          improved = true;
+        }
+      }
+    }
+  }
+
   // ── Step 5: Enroll students ───────────────────────────────────────────────
-  // Map courseId → sections that are schedulable (have a period)
+  // Map courseId → sections that have a period assigned
   const availableSections = new Map<string, Section[]>();
   for (const sec of sections) {
     if (sec.period !== null) {
@@ -201,11 +382,17 @@ export function runScheduler(
     }
   }
 
-  // For each student, try to place each requested course
   for (const student of students) {
     const usedPeriods = new Set<number>();
 
-    for (const courseId of student.requestedCourseIds) {
+    // Process most-constrained courses first (fewest section options)
+    const orderedRequests = [...student.requestedCourseIds].sort(
+      (a, b) =>
+        (availableSections.get(a)?.length ?? 0) -
+        (availableSections.get(b)?.length ?? 0),
+    );
+
+    for (const courseId of orderedRequests) {
       const candidates = availableSections.get(courseId) ?? [];
       const course = courseById(courses, courseId);
 
@@ -224,18 +411,17 @@ export function runScheduler(
       }
 
       if (!placed) {
-        // Check why: period conflict vs full sections
         const allFull = candidates.every(
           (s) => s.studentIds.length >= (course?.maxEnrollment ?? 99),
         );
-        const periodConflict = candidates.some((s) =>
-          usedPeriods.has(s.period!),
-        );
+        const periodConflict =
+          candidates.length > 0 &&
+          candidates.every((s) => usedPeriods.has(s.period!));
 
         if (periodConflict) {
           conflicts.push({
             type: 'period_conflict',
-            message: `${student.name} has a period conflict for ${course?.name ?? courseId} — all sections overlap with another course.`,
+            message: `${student.name} has a period conflict for ${course?.name ?? courseId} — all sections overlap with another assigned course.`,
             studentId: student.id,
             courseId,
           });
@@ -260,7 +446,6 @@ export function runScheduler(
 
   // ── Step 6: Build output structures ──────────────────────────────────────
 
-  // Student schedules
   const studentSchedules: StudentSchedule[] = students.map((student) => {
     const enrolled: StudentSchedule['assignments'] = [];
     const unplaced: string[] = [];
@@ -298,7 +483,6 @@ export function runScheduler(
     };
   });
 
-  // Teacher schedules
   const teacherSchedules: TeacherSchedule[] = teachers.map((teacher) => {
     const assignedSections = sections.filter(
       (s) => s.teacherId === teacher.id && s.period !== null,
@@ -324,7 +508,6 @@ export function runScheduler(
     };
   });
 
-  // Summary metrics
   const unassignedSections = sections.filter(
     (s) => s.teacherId === null || s.period === null,
   ).length;
@@ -338,7 +521,7 @@ export function runScheduler(
     0,
   );
 
-  // Deduplicate conflicts (same type + message)
+  // Deduplicate conflicts by type + message
   const seen = new Set<string>();
   const dedupedConflicts = conflicts.filter((c) => {
     const key = `${c.type}|${c.message}`;
